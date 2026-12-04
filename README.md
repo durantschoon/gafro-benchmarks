@@ -225,10 +225,10 @@ translations of `(0, 1, 0)`; each joint composes `fixed_frame * rotor(q)`, with
 identity base and tool frames. The deterministic input sequence alternates the
 oracle vector `[0, tau/4]` with a small equal-and-opposite perturbation.
 
-C++ passes the full eight-coefficient FK motor oracle and the column-major 6x2
-base-frame spatial Jacobian oracle. Rust passes the same FK oracle. Its current
-Jacobian API omits a joint's own origin transform while placing that joint axis,
-so that workload is explicitly unsupported rather than compared as equivalent.
+C++ and Rust pass the full eight-coefficient FK motor oracle and the
+column-major 6x2 base-frame spatial Jacobian oracle. The Rust adapter times
+`ModernKinematicChain::geometric_jacobian` itself and checks every coefficient
+of both columns before timing.
 Idris 2 remains unsupported for both IDs because this benchmark has no validated
 adapter from its robotics surface to the canonical chain. Chain construction is
 outside every timed region; allocation counts are omitted because no comparable,

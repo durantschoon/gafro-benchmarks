@@ -6,12 +6,10 @@ use gafro::algebra::blades::{E01, E12};
 use gafro::algebra::OrthogonalMultivector32;
 use gafro::algebra::cga::batch_motor::BatchMotorSoA;
 use gafro::algebra::cga::batch_point::BatchPointSoA;
-use gafro::algebra::cga::motor::Motor;
-use gafro::algebra::cga::rotor::Rotor;
-use gafro::algebra::cga::point::Point;
-use gafro::algebra::cga::translator::Translator;
-use gafro::physics::{Inertia, Twist};
-use gafro::robots::{Joint, KinematicChain};
+use gafro::modern::cga::{ModernPoint, ModernPointPair};
+use gafro::modern::physics::{ModernInertia, ModernTwist};
+use gafro::modern::robotics::{ModernJoint, ModernKinematicChain};
+use gafro::modern::versor::{ModernMotor, ModernRotor, ModernTranslator};
 
 struct Provenance { revision: String, dirty: bool, compiler: String, target: String, flags: String }
 
@@ -63,33 +61,32 @@ fn unsupported(id: &'static str, reason: &'static str) -> ResultRow {
 /// wrench coordinate (f1, f2, tau12, f3, tau13, tau23) and the checksum; a
 /// mismatch is evidence about gafro-rust, so it becomes a "failed" row with no
 /// timing instead of aborting the adapter.
-fn full_tensor_inertia_action(warmups: u64, operations: u64, samples: usize, twist: &Twist) -> ResultRow {
+fn full_tensor_inertia_action(warmups: u64, operations: u64, samples: usize, twist: &ModernTwist) -> ResultRow {
     let id = "spatial_inertia_action/f64/full_tensor_wrench_checksum";
-    // from_mass_inertia(mass, ixx, ixy, ixz, iyy, iyz, izz) places the
-    // parameters exactly as gafro-cpp's tensor-entry constructor does
-    // (gafro-rust src/physics/inertia.rs:46-75), so pass the tensor's entries.
-    let inertia = Inertia::from_mass_inertia(2.0, 0.5, 0.05, 0.02, 0.6, 0.03, 0.8);
+    // from_mass_inertia(mass, ixx, ixy, ixz, iyy, iyz, izz) takes the entries
+    // of the symmetric tensor, as gafro-cpp's tensor-entry constructor does.
+    let inertia = ModernInertia::from_mass_inertia(2.0, 0.5, 0.05, 0.02, 0.6, 0.03, 0.8);
     let expected = [2.0, 4.0, 0.08, 6.0, 0.102, 0.142];
     let expected_checksum = 12.324;
-    let observed = inertia.apply(twist).blades;
+    let observed = *inertia.apply(twist).coefficients();
     let observed_checksum: f64 = observed.iter().sum();
     let matches = observed.iter().zip(expected.iter())
         .all(|(actual, wanted)| actual.is_finite() && (actual - wanted).abs() <= 1.0e-10)
         && (observed_checksum - expected_checksum).abs() <= 1.0e-10;
     if !matches {
         return ResultRow { id, status: "failed",
-            reason: format!("untimed oracle mismatch in gafro-rust Inertia::from_mass_inertia(mass, ixx, ixy, ixz, iyy, iyz, izz) applied to the twist: expected wrench coordinates (f1, f2, tau12, f3, tau13, tau23) {expected:?}, observed {observed:?}"),
+            reason: format!("untimed oracle mismatch in gafro-rust ModernInertia::from_mass_inertia(mass, ixx, ixy, ixz, iyy, iyz, izz) applied to the twist: expected wrench coordinates (f1, f2, tau12, f3, tau13, tau23) {expected:?}, observed {observed:?}"),
             warmup_operations: 0, operations_per_sample: 0, durations_ns: Vec::new(), oracle: None };
     }
     measure(id, expected_checksum, warmups, operations, 1, samples, |_| {
         let wrench = black_box(&inertia).apply(black_box(twist));
-        black_box(wrench.blades.iter().sum())
+        black_box(wrench.coefficients().iter().sum())
     })
 }
 
 fn batch_motor<const N: usize>(profile: &str, id: &'static str) -> ResultRow {
-    let first = Motor::from(Translator::from_displacement(1.0, 2.0, 3.0));
-    let second = Motor::from(Translator::from_displacement(-0.5, 0.25, 1.5));
+    let first = ModernMotor::from(ModernTranslator::from_displacement(1.0, 2.0, 3.0));
+    let second = ModernMotor::from(ModernTranslator::from_displacement(-0.5, 0.25, 1.5));
     let left = BatchMotorSoA::<f64, N>::from_slice(&vec![first; N]);
     let right = BatchMotorSoA::<f64, N>::from_slice(&vec![second; N]);
     let invocations = if profile == "smoke" { 1 } else { 16_384 / N as u64 };
@@ -103,8 +100,8 @@ fn batch_motor<const N: usize>(profile: &str, id: &'static str) -> ResultRow {
 }
 
 fn batch_point<const N: usize>(profile: &str, id: &'static str) -> ResultRow {
-    let motor = Motor::from(Translator::from_displacement(1.0, 2.0, 3.0));
-    let points = BatchPointSoA::<f64, N>::from_slice(&vec![Point::new(2.5, -1.5, 4.0); N]);
+    let motor = ModernMotor::from(ModernTranslator::from_displacement(1.0, 2.0, 3.0));
+    let points = BatchPointSoA::<f64, N>::from_slice(&vec![ModernPoint::new(2.5, -1.5, 4.0); N]);
     let invocations = if profile == "smoke" { 1 } else { 16_384 / N as u64 };
     let warmups = if profile == "smoke" { 1 } else { 4_096 / N as u64 };
     let samples = if profile == "smoke" { 3 } else { 15 };
@@ -122,23 +119,12 @@ fn orthogonal_operands() -> (OrthogonalMultivector32, OrthogonalMultivector32) {
     (left, right)
 }
 
-fn corrected_jacobian_checksum(chain: &KinematicChain, angles: &[f64]) -> f64 {
-    let mut prefix = Motor::<f64>::identity();
-    let mut checksum = 0.0;
-    for (index, joint) in chain.joints.iter().enumerate() {
-        let frame = prefix.compose(&joint.origin_transform);
-        let generator = joint.compute_generator();
-        let column = generator.mv.sandwich_product(&frame.to_multivector());
-        checksum += column.get(gafro::algebra::blades::E12)
-            + column.get(gafro::algebra::blades::E13)
-            + column.get(gafro::algebra::blades::E23)
-            + column.get(gafro::algebra::blades::E1I)
-            + column.get(gafro::algebra::blades::E2I)
-            + column.get(gafro::algebra::blades::E3I);
-        let q = angles.get(index).copied().unwrap_or(0.0);
-        prefix = prefix.compose(&joint.compute_motor(q));
-    }
-    checksum
+/// Sum of the coefficients (e12, e13, e23, e1i, e2i, e3i) of every column of
+/// the base-frame geometric Jacobian, one twist column per joint.
+fn jacobian_checksum(chain: &ModernKinematicChain, angles: &[f64]) -> f64 {
+    chain.geometric_jacobian(angles).iter()
+        .map(|column| column.coefficients().iter().sum::<f64>())
+        .sum()
 }
 
 fn durations_json(values: &[u128]) -> String {
@@ -177,16 +163,16 @@ fn main() {
     let warmups = if profile == "smoke" { 8 } else { 1_000 };
     let operations = if profile == "smoke" { 1_000 } else { 10_000 };
     let samples = if profile == "smoke" { 3 } else { 15 };
-    let first_motor = Motor::from(Translator::from_displacement(1.0, 2.0, 3.0));
-    let second_motor = Motor::from(Translator::from_displacement(-0.5, 0.25, 1.5));
-    let first_point = Point::new(2.5, -1.5, 4.0);
-    let second_point = Point::new(3.0, 2.0, -1.0);
-    let outer_left = [Point::new(1.0, 0.0, 0.0), Point::new(1.125, 0.0, 0.0)];
-    let outer_right = [Point::new(0.0, 1.0, 0.0), Point::new(0.0, 1.0 / 1.125, 0.0)];
-    let robotics_frame = Motor::from(Translator::from_displacement(0.0, 1.0, 0.0));
-    let mut robotics_chain = KinematicChain::new();
-    robotics_chain.add_joint(Joint::revolute([0.0, 0.0, 1.0], robotics_frame));
-    robotics_chain.add_joint(Joint::revolute([0.0, 0.0, 1.0], robotics_frame));
+    let first_motor = ModernMotor::from(ModernTranslator::from_displacement(1.0, 2.0, 3.0));
+    let second_motor = ModernMotor::from(ModernTranslator::from_displacement(-0.5, 0.25, 1.5));
+    let first_point = ModernPoint::new(2.5, -1.5, 4.0);
+    let second_point = ModernPoint::new(3.0, 2.0, -1.0);
+    let outer_left = [ModernPoint::new(1.0, 0.0, 0.0), ModernPoint::new(1.125, 0.0, 0.0)];
+    let outer_right = [ModernPoint::new(0.0, 1.0, 0.0), ModernPoint::new(0.0, 1.0 / 1.125, 0.0)];
+    let robotics_frame = ModernMotor::from(ModernTranslator::from_displacement(0.0, 1.0, 0.0));
+    let mut robotics_chain = ModernKinematicChain::new();
+    robotics_chain.add_joint(ModernJoint::revolute([0.0, 0.0, 1.0], robotics_frame));
+    robotics_chain.add_joint(ModernJoint::revolute([0.0, 0.0, 1.0], robotics_frame));
     let robotics_positions = [[0.0, std::f64::consts::FRAC_PI_2],
         [1.0 / 1024.0, std::f64::consts::FRAC_PI_2 - 1.0 / 1024.0]];
     let robotics_oracle_motor = robotics_chain.forward_kinematics(&robotics_positions[0]);
@@ -194,6 +180,15 @@ fn main() {
         0.0, 0.0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2, 0.0, 0.0];
     for (actual, expected) in robotics_oracle_motor.blades.iter().zip(robotics_expected_motor) {
         require_close("robotics FK coefficient", *actual, expected);
+    }
+    // Untimed: every coefficient of both Jacobian columns, in the contract's
+    // (e12, e13, e23, e1i, e2i, e3i) order.
+    let robotics_expected_jacobian = [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 2.0, 0.0, 0.0]];
+    let robotics_oracle_jacobian = robotics_chain.geometric_jacobian(&robotics_positions[0]);
+    for (column, expected_column) in robotics_oracle_jacobian.iter().zip(robotics_expected_jacobian) {
+        for (actual, expected) in column.coefficients().iter().zip(expected_column) {
+            require_close("robotics Jacobian coefficient", *actual, expected);
+        }
     }
     let (orthogonal_left, orthogonal_right) = orthogonal_operands();
     let mut rows = vec![unsupported("dense_geometric_product/f64/scalar",
@@ -215,22 +210,22 @@ fn main() {
         black_box(result.scalar())
     }));
     rows.push(measure("sandwich_point_transform/f64/e1", 3.5, warmups, operations, 1, samples, |i| {
-        let result = if i & 1 == 0 { black_box(&first_motor).apply(black_box(&first_point)) }
-                     else { black_box(&second_motor).apply(black_box(&second_point)) };
+        let result = if i & 1 == 0 { black_box(&first_motor).transform_point(black_box(&first_point)) }
+                     else { black_box(&second_motor).transform_point(black_box(&second_point)) };
         black_box(result.x())
     }));
     rows.push(measure("point_pair_outer_product/f64/e12", 1.0, warmups, operations, 1, samples, |i| {
         let lane = (i & 1) as usize;
-        let result = black_box(&outer_left[lane].mv).outer_product(black_box(&outer_right[lane].mv));
-        black_box(result.get(E12))
+        let result = ModernPointPair::from_points(black_box(&outer_left[lane]), black_box(&outer_right[lane]));
+        black_box(result.blade(E12))
     }));
     rows.push(measure("rotor_construction/f64/scalar", std::f64::consts::FRAC_1_SQRT_2,
         warmups, operations, 1, samples, |_| {
-            let rotor = Rotor::from_axis_angle(0.0, 0.0, 1.0, std::f64::consts::FRAC_PI_2);
-            rotor.scalar()
+            let rotor = ModernRotor::from_axis_angle(0.0, 0.0, 1.0, std::f64::consts::FRAC_PI_2);
+            rotor.blades[0]
         }));
     rows.push(measure("translator_construction/f64/e1i", -0.5, warmups, operations, 1, samples, |_| {
-        let translator = Translator::from_displacement(1.0, 2.0, 3.0);
+        let translator = ModernTranslator::from_displacement(1.0, 2.0, 3.0);
         require_close("translator construction e2i", translator.blades[2], -1.0);
         require_close("translator construction e3i", translator.blades[3], -1.5);
         translator.blades[1]
@@ -242,21 +237,23 @@ fn main() {
         }));
     rows.push(measure("robotics_geometric_jacobian_2r/f64/base_checksum", 5.0,
         warmups, operations, 1, samples, |i| {
-            corrected_jacobian_checksum(&robotics_chain, &robotics_positions[(i & 1) as usize])
+            jacobian_checksum(black_box(&robotics_chain), black_box(&robotics_positions[(i & 1) as usize]))
         }));
-    let physics_inertia = Inertia::from_mass_inertia(2.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.8);
-    let physics_twist = Twist::new(0.1, 0.2, 0.3, 1.0, 2.0, 3.0);
-    let oracle_wrench = physics_inertia.apply(&physics_twist);
-    require_close("physics wrench f1", oracle_wrench.blades[0], 2.0);
-    require_close("physics wrench f2", oracle_wrench.blades[1], 4.0);
-    require_close("physics wrench tau12", oracle_wrench.blades[2], 0.08);
-    require_close("physics wrench f3", oracle_wrench.blades[3], 6.0);
-    require_close("physics wrench tau13", oracle_wrench.blades[4], 0.10);
-    require_close("physics wrench tau23", oracle_wrench.blades[5], 0.15);
+    let physics_inertia = ModernInertia::from_mass_inertia(2.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.8);
+    // The contract gives the twist and the wrench as blade coefficients, in
+    // the orders (e12, e13, e23, e1i, e2i, e3i) and (e01, e02, e12, e03, e13, e23).
+    let physics_twist = ModernTwist::from_coefficients([0.1, 0.2, 0.3, 1.0, 2.0, 3.0]);
+    let oracle_wrench = *physics_inertia.apply(&physics_twist).coefficients();
+    require_close("physics wrench f1", oracle_wrench[0], 2.0);
+    require_close("physics wrench f2", oracle_wrench[1], 4.0);
+    require_close("physics wrench tau12", oracle_wrench[2], 0.08);
+    require_close("physics wrench f3", oracle_wrench[3], 6.0);
+    require_close("physics wrench tau13", oracle_wrench[4], 0.10);
+    require_close("physics wrench tau23", oracle_wrench[5], 0.15);
     rows.push(measure("spatial_inertia_action/f64/wrench_checksum", 12.33,
         warmups, operations, 1, samples, |_| {
             let wrench = black_box(&physics_inertia).apply(black_box(&physics_twist));
-            black_box(wrench.blades.iter().sum())
+            black_box(wrench.coefficients().iter().sum())
         }));
     rows.push(measure("spatial_inertia_transform/f64/e01_mass", 2.0,
         warmups, operations, 1, samples, |_| {
